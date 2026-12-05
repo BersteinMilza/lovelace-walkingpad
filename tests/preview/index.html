@@ -175,7 +175,16 @@
       await import("../../dist/walkingpad-card.js");
       const card = document.getElementById("card");
       // Poids : sert à estimer les calories absentes en WiLink.
-      card.setConfig({ entity: "sensor.c2_walkingpad_state", weight: 70 });
+      // Profils : poids + paliers par personne, sélectionnables dans la carte.
+      card.setConfig({
+        entity: "sensor.c2_walkingpad_state",
+        weight: 70,
+        presets: [2, 3.5, 4.5, 6],
+        profiles: [
+          { name: "Marco", weight: 74, presets: [2, 3.5, 4.5, 6] },
+          { name: "Polo", weight: 61, presets: [1.5, 2.5, 3.5, 4.5] },
+        ],
+      });
       card.hass = hass;
     </script>
   </body>

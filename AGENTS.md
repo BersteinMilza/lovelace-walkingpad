@@ -42,6 +42,14 @@ Unités et données :
   avec `weight` (option) via l'équation ACSM, marqué `≈`.
 - « Libérer le tapis » = `switch.turn_off` sur `walkingpad_stay_connected`
   (déconnexion BLE immédiate) ; « Reprendre le lien » = `turn_on`.
+- `presets` et `profiles` vivent **dans la carte** (pas dans l'intégration) :
+  les paliers sont saisis dans l'unité affichée puis ramenés en natif
+  (`÷ _unit().factor`), alignés sur le pas et clampés aux bornes.
+- Profil actif : `localStorage["walkingpad-card:profile:<device_id>"]` (par
+  navigateur) ; un seul profil s'applique sans sélecteur.
+- Lissage : `_refreshTrends()` (appelé par `willUpdate`) échantillonne
+  durée/distance/pas/calories et `_smoothTotal()` extrapole entre deux poussées
+  (tick 1 s, plafond 6 s, jamais à l'arrêt).
 
 Cas à ne pas casser :
 

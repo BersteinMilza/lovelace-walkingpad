@@ -10,7 +10,7 @@
 
 import { LitElement, html, css, nothing } from "./vendor/lit.js";
 
-const CARD_VERSION = "0.2.0";
+const CARD_VERSION = "0.3.0";
 const PLATFORM = "king_smith";
 
 /* ------------------------------------------------------------------ *
@@ -97,6 +97,9 @@ const I18N = {
     caloriesEst: "Estimation d'après votre poids ({w} kg) : ce tapis ne remonte pas les calories.",
     noWeight:
       "Ce tapis ne remonte pas les calories. Renseignez votre poids dans les options de la carte pour les estimer.",
+    profile: "Profil",
+    ed_presets: "Paliers de vitesse",
+    ed_advanced: "Profils : option YAML « profiles » (voir le README).",
     ed_hint:
       "Choisissez n'importe quelle entité du tapis : les autres sont retrouvées automatiquement (même appareil, plateforme king_smith).",
     ed_stats: "Statistiques (durée, distance, pas, calories)",
@@ -160,6 +163,9 @@ const I18N = {
     caloriesEst: "Estimate from your weight ({w} kg): this treadmill doesn't report calories.",
     noWeight:
       "This treadmill doesn't report calories. Set your weight in the card options to estimate them.",
+    profile: "Profile",
+    ed_presets: "Speed presets",
+    ed_advanced: "Profiles: YAML option « profiles » (see README).",
     ed_hint:
       "Pick any entity of the treadmill: the others are discovered automatically (same device, king_smith platform).",
     ed_stats: "Statistics (duration, distance, steps, calories)",
@@ -178,6 +184,40 @@ const I18N = {
  *  Helpers
  * ------------------------------------------------------------------ */
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+/** Paliers de vitesse configurés (unités d'affichage), ou null. */
+function sanitizePresets(list) {
+  if (!Array.isArray(list)) return null;
+  const out = [];
+  for (const raw of list) {
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value <= 0 || value > 99) continue;
+    out.push(value);
+    if (out.length >= 8) break;
+  }
+  return out.length ? out : null;
+}
+
+/** Profils : nom unique, poids optionnel, paliers optionnels. */
+function sanitizeProfiles(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object") continue;
+    const name = String(raw.name ?? "").trim().slice(0, 40);
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    const weight = Number(raw.weight);
+    out.push({
+      name,
+      weight: Number.isFinite(weight) && weight >= 20 && weight <= 300 ? weight : null,
+      presets: sanitizePresets(raw.presets),
+    });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
 
 function langOf(hass) {
   const l = (hass?.language || "en").slice(0, 2).toLowerCase();
@@ -291,14 +331,19 @@ class WalkingPadCard extends LitElement {
     this._pendingStayUntil = 0;
     this._confirmRelease = false;
     this._confirmTimer = null;
+    this._storedProfile = undefined;
+    this._trend = {};
     this._now = Date.now();
   }
 
   connectedCallback() {
     super.connectedCallback();
+    // 1 s : les compteurs sont extrapolés entre deux poussées de l'intégration
+    // (~5 s), sinon les tuiles sautent d'un cran à chaque mise à jour.
     this._tick = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       this._now = Date.now();
-    }, 5000);
+    }, 1000);
   }
 
   disconnectedCallback() {
@@ -322,11 +367,16 @@ class WalkingPadCard extends LitElement {
       show_incline: true,
       accent: "",
       weight: null,
+      presets: null,
+      profiles: [],
       ...config,
     };
     // Poids en kg, borné : sert uniquement à estimer les calories.
     const weight = Number(this.config.weight);
     this.config.weight = Number.isFinite(weight) && weight >= 20 && weight <= 300 ? weight : null;
+    this.config.presets = sanitizePresets(this.config.presets);
+    this.config.profiles = sanitizeProfiles(this.config.profiles);
+    this._storedProfile = undefined;
     this._memo = null;
   }
 
@@ -378,6 +428,56 @@ class WalkingPadCard extends LitElement {
     const s = this._st(id);
     const v = s ? parseFloat(s.attributes?.[attr]) : NaN;
     return Number.isFinite(v) ? v : null;
+  }
+
+  willUpdate(changed) {
+    if (changed.has("hass") || changed.has("config")) this._refreshTrends();
+  }
+
+  /**
+   * Taux de progression des compteurs (durée, distance, pas, calories).
+   *
+   * L'intégration ne pousse l'état que toutes les ~5 s. On garde le dernier
+   * échantillon et on extrapole entre deux poussées : les tuiles avancent en
+   * continu au lieu de sauter d'un cran, sans dériver si le lien se coupe
+   * (l'extrapolation est plafonnée à 6 s).
+   */
+  _refreshTrends() {
+    const r = this._r || {};
+    const ids = [r.duration, r.distance, r.steps, r.calories].filter(Boolean);
+    if (!ids.length) return;
+    for (const id of ids) {
+      const s = this._st(id);
+      const value = this._num(id);
+      if (!s || value === null) {
+        this._trend[id] = null;
+        continue;
+      }
+      const ts = new Date(s.last_updated || s.last_changed || 0).getTime();
+      if (!Number.isFinite(ts)) continue;
+      const prev = this._trend[id];
+      if (prev && prev.ts === ts && prev.value === value) continue;
+      let rate = 0;
+      if (prev && ts > prev.ts && value >= prev.value) {
+        const instant = (value - prev.value) / ((ts - prev.ts) / 1000);
+        // Moyenne glissante : un échantillon isolé ne fait pas sursauter la valeur.
+        rate = prev.rate ? prev.rate * 0.4 + instant * 0.6 : instant;
+      }
+      this._trend[id] = { value, ts, rate: Math.max(0, rate) };
+    }
+  }
+
+  /** Valeur d'un compteur interpolée depuis le dernier échantillon. */
+  _smoothTotal(id, running, now = Date.now()) {
+    const value = this._num(id);
+    if (value === null) return null;
+    const trend = this._trend?.[id];
+    if (!running || !trend || trend.value !== value || trend.rate <= 0) return value;
+    const age = (now - trend.ts) / 1000;
+    // Échantillon trop vieux (séance en pause, lien coupé) : on ne prolonge
+    // pas un rythme qui date de plusieurs intervalles.
+    if (age < 0 || age > 12) return value;
+    return value + trend.rate * Math.min(age, 6);
   }
 
   _t() {
@@ -444,6 +544,55 @@ class WalkingPadCard extends LitElement {
   _isAuto() {
     // En mode auto, l'intégration ne crée pas le number de vitesse.
     return !this._r.speedNumber && !!this._r.belt;
+  }
+
+  /* -------------------------- profils -------------------------- */
+
+  _profiles() {
+    return this.config?.profiles || [];
+  }
+
+  _profileStorageKey() {
+    const id = this._r?._deviceId || this.config?.entity || "walkingpad";
+    return `walkingpad-card:profile:${id}`;
+  }
+
+  _storedProfileName() {
+    if (this._storedProfile !== undefined) return this._storedProfile;
+    let name = null;
+    try {
+      name = typeof localStorage !== "undefined" ? localStorage.getItem(this._profileStorageKey()) : null;
+    } catch {
+      // Navigation privée : la sélection reste en mémoire.
+      name = null;
+    }
+    this._storedProfile = name;
+    return name;
+  }
+
+  _activeProfile() {
+    const profiles = this._profiles();
+    if (!profiles.length) return null;
+    if (profiles.length === 1) return profiles[0];
+    const stored = this._storedProfileName();
+    return profiles.find((p) => p.name === stored) || profiles[0];
+  }
+
+  _selectProfile(name) {
+    this._storedProfile = name;
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(this._profileStorageKey(), name);
+      }
+    } catch {
+      // Stockage indisponible : la sélection reste en mémoire.
+    }
+    this.requestUpdate();
+  }
+
+  /** Poids du profil actif, sinon poids global de la carte. */
+  _weight() {
+    return this._activeProfile()?.weight ?? this.config?.weight ?? null;
   }
 
   /* -------------------------- actions -------------------------- */
@@ -569,9 +718,9 @@ class WalkingPadCard extends LitElement {
    * la convertit en miles si le système d'unités est impérial : on lit donc
    * `unit_of_measurement` au lieu de supposer des mètres.
    */
-  _distanceKm(id) {
-    const value = this._num(id);
-    if (value === null) return null;
+  _distanceKm(id, rawValue) {
+    const value = rawValue ?? this._num(id);
+    if (value === null || value === undefined) return null;
     const unit = String(this._st(id)?.attributes?.unit_of_measurement || "km").toLowerCase();
     if (unit === "m") return value / 1000;
     if (unit === "mi") return value * 1.609344;
@@ -581,8 +730,8 @@ class WalkingPadCard extends LitElement {
     return value;
   }
 
-  _fmtDistance(id) {
-    const km = this._distanceKm(id);
+  _fmtDistance(id, rawValue) {
+    const km = this._distanceKm(id, rawValue);
     if (km === null) return "—";
     const mi = (this.hass?.config?.unit_system?.length || "km") === "mi";
     const value = mi ? km / 1.609344 : km;
@@ -598,11 +747,11 @@ class WalkingPadCard extends LitElement {
    * puis kcal/min = VO2 × poids(kg) / 200. Repli sur la distance (≈ 0,7 kcal
    * par kg et par km) quand la vitesse instantanée est nulle (pause).
    */
-  _estimatedCalories() {
-    const weight = this.config?.weight;
+  _estimatedCalories(duration) {
+    const weight = this._weight();
     if (!weight) return null;
     const r = this._r;
-    const duration = this._num(r.duration); // secondes
+    if (duration === undefined) duration = this._num(r.duration); // secondes
     const speed = this._num(r.speed) ?? this._targetSpeed(); // km/h natifs
     if (duration && duration > 0 && speed && speed > 0.3) {
       const vo2 = 0.1 * ((speed * 1000) / 60) + 3.5;
@@ -819,13 +968,13 @@ class WalkingPadCard extends LitElement {
     const { t, r, running, auto, hasControl, target, bounds, unit, beltState } = ctx;
 
     if (!hasControl) {
-      return html`<div class="hint">
+      return html`${this._renderProfiles()}<div class="hint">
         <ha-icon icon="mdi:information-outline"></ha-icon>
         <span>${t.noControl}<br /><small>${t.enableRemote}</small></span>
       </div>`;
     }
 
-    return html`
+    return html`${this._renderProfiles()}
       <div class="main-row">
         <div class="pulse-wrap">
           ${running ? html`<span class="pulse"></span>` : ""}
@@ -895,6 +1044,27 @@ class WalkingPadCard extends LitElement {
   }
 
   /* ---------------------------------------------------------------- *
+   *  Profils (sélecteur affiché dès deux profils configurés)
+   * ---------------------------------------------------------------- */
+  _renderProfiles() {
+    const profiles = this._profiles();
+    if (profiles.length < 2) return "";
+    const active = this._activeProfile();
+    return html`<div class="profiles" role="group" aria-label=${this._t().profile}>
+      ${profiles.map(
+        (profile) => html`<button
+          class="profile ${active === profile ? "on" : ""}"
+          title=${profile.weight ? `${profile.name} — ${profile.weight} kg` : profile.name}
+          @click=${() => this._selectProfile(profile.name)}
+        >
+          <ha-icon icon="mdi:account"></ha-icon>
+          <span>${profile.name}</span>
+        </button>`
+      )}
+    </div>`;
+  }
+
+  /* ---------------------------------------------------------------- *
    *  Tapis animé
    * ---------------------------------------------------------------- */
   _renderBeltStrip(ctx) {
@@ -911,12 +1081,13 @@ class WalkingPadCard extends LitElement {
   }
 
   _renderStats(ctx) {
-    const { t, r } = ctx;
-    const duration = this._num(r.duration);
-    const steps = this._num(r.steps);
+    const { t, r, running } = ctx;
+    const duration = this._smoothTotal(r.duration, running);
+    const distance = this._smoothTotal(r.distance, running);
+    const steps = this._smoothTotal(r.steps, running);
     // Protocole WiLink : aucune entité calories → estimation locale.
-    const calories = this._num(r.calories);
-    const estimated = calories === null ? this._estimatedCalories() : null;
+    const calories = this._smoothTotal(r.calories, running);
+    const estimated = calories === null ? this._estimatedCalories(duration) : null;
     const caloriesValue =
       calories !== null
         ? `${Math.round(calories)}\u2009kcal`
@@ -927,11 +1098,11 @@ class WalkingPadCard extends LitElement {
       calories !== null
         ? ""
         : estimated !== null
-          ? t.caloriesEst.replace("{w}", this.config.weight)
+          ? t.caloriesEst.replace("{w}", this._weight())
           : t.noWeight;
     const tiles = [
       { icon: "mdi:timer-outline", label: t.time, value: this._fmtDuration(duration) },
-      { icon: "mdi:map-marker-distance", label: t.distance, value: this._fmtDistance(r.distance) },
+      { icon: "mdi:map-marker-distance", label: t.distance, value: this._fmtDistance(r.distance, distance) },
       { icon: "mdi:shoe-print", label: t.steps, value: steps === null ? "—" : Math.round(steps).toLocaleString(this.hass?.language || "en") },
       { icon: "mdi:fire", label: t.calories, value: caloriesValue, title: caloriesTitle },
     ];
@@ -1031,6 +1202,23 @@ class WalkingPadCard extends LitElement {
 
   _presets() {
     const { min, max, step } = this._bounds();
+    const profile = this._activeProfile();
+    const configured = profile?.presets ?? this.config?.presets;
+    if (configured && configured.length) {
+      // Les paliers YAML sont dans l'unité affichée (km/h ou mph) : on les
+      // ramène en unité native avant de les clamper aux bornes du modèle.
+      const { factor } = this._unit();
+      const out = [];
+      for (const display of configured) {
+        const native = display / (factor || 1);
+        const snapped = clamp(Math.round(native / step) * step, min, max);
+        const value = Math.round(snapped * 100) / 100;
+        if (!out.includes(value)) out.push(value);
+      }
+      if (out.length) return out;
+    }
+
+    // Paliers calculés depuis les bornes du modèle si rien n'est configuré.
     // On évite les vitesses trop basses (0,5 km/h) : peu utiles en séance.
     const floor = Math.max(min, Math.min(2, max - step * 2));
     const candidates = [];
@@ -1461,6 +1649,43 @@ WalkingPadCard.styles = css`
     text-transform: uppercase;
     color: #94a3b8;
   }
+  /* ---------- presets ---------- */
+  .profiles {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .profile {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 0;
+    cursor: pointer;
+    padding: 4px 10px 4px 8px;
+    border-radius: 999px;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+    color: #94a3b8;
+    background: rgba(255, 255, 255, 0.055);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+    -webkit-tap-highlight-color: transparent;
+    transition: background 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+  }
+  .profile ha-icon {
+    --mdc-icon-size: 14px;
+  }
+  .profile:hover {
+    color: #e2e8f0;
+    background: rgba(255, 255, 255, 0.1);
+  }
+  .profile.on {
+    color: #05140d;
+    background: var(--wp-accent);
+    box-shadow: 0 4px 14px color-mix(in srgb, var(--wp-accent) 32%, transparent);
+  }
   .presets {
     display: flex;
     gap: 5px;
@@ -1801,6 +2026,33 @@ class WalkingPadCardEditor extends LitElement {
     `;
   }
 
+  _presetsRow(t) {
+    const presets = this._config.presets;
+    const unit = (this.hass?.config?.unit_system?.length || "km") === "mi" ? "mph" : "km/h";
+    return html`
+      <label class="row">
+        <span>${t.ed_presets} (${unit})</span>
+        <input
+          class="text"
+          type="text"
+          inputmode="decimal"
+          placeholder="2, 3.5, 4.5, 6"
+          .value=${Array.isArray(presets) ? presets.join(", ") : ""}
+          @change=${(ev) => {
+            const values = ev.target.value
+              .split(/[,;\s]+/)
+              .map((v) => parseFloat(v))
+              .filter((v) => Number.isFinite(v) && v > 0);
+            this._changed((c) => {
+              if (values.length) c.presets = values;
+              else delete c.presets;
+            });
+          }}
+        />
+      </label>
+    `;
+  }
+
   _weightRow(t) {
     return html`
       <label class="row">
@@ -1846,7 +2098,9 @@ class WalkingPadCardEditor extends LitElement {
         ${this._toggleRow(t.ed_protocol, "show_protocol")}
         ${this._toggleRow(t.ed_sound, "show_sound")}
         ${this._toggleRow(t.ed_incline, "show_incline")}
+        ${this._presetsRow(t)}
         ${this._weightRow(t)}
+        <p class="hint">${t.ed_advanced}</p>
       </div>
     `;
   }
@@ -1902,6 +2156,18 @@ WalkingPadCardEditor.styles = css`
   }
   .row input[type="checkbox"]:checked::after {
     transform: translateX(16px);
+  }
+  .row input.text {
+    width: 150px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 8px;
+    font: inherit;
+    font-size: 13px;
+    text-align: right;
+    color: var(--primary-text-color);
+    background: var(--card-background-color);
+    box-shadow: inset 0 0 0 1px var(--divider-color, rgba(255, 255, 255, 0.12));
   }
   .row input.num {
     width: 84px;

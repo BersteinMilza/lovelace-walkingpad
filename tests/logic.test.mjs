@@ -242,6 +242,132 @@ assert.equal(cardLink.hass.calls.pop()?.service, "turn_on");
 assert.equal(cardLink._pendingStay, true);
 clearTimeout(cardLink._confirmTimer);
 
+/* 3d. Profils : poids et paliers par personne ------------------------ */
+const cardProfiles = new WalkingPadCard();
+cardProfiles.hass = hassNoCal;
+cardProfiles.setConfig({
+  entity: "sensor.c2_etat",
+  weight: 80,
+  presets: [2, 3, 4],
+  profiles: [
+    { name: "Marco", weight: 74, presets: [2, 4, 6] },
+    { name: "Polo", weight: 61, presets: [1.5, 3, 4.5] },
+  ],
+});
+assert.equal(cardProfiles._profiles().length, 2);
+assert.equal(cardProfiles._activeProfile().name, "Marco", "profil par défaut : le premier");
+assert.equal(cardProfiles._weight(), 74, "poids du profil actif");
+assert.deepEqual(cardProfiles._presets(), [2, 4, 6], "paliers du profil actif");
+
+cardProfiles._selectProfile("Polo");
+assert.equal(cardProfiles._activeProfile().name, "Polo");
+assert.equal(cardProfiles._weight(), 61);
+assert.deepEqual(cardProfiles._presets(), [1.5, 3, 4.5]);
+
+// Un seul profil : il s'applique sans sélecteur, même si un autre nom est stocké.
+const cardOne = new WalkingPadCard();
+cardOne.hass = hassNoCal;
+cardOne.setConfig({
+  entity: "sensor.c2_etat",
+  weight: 80,
+  profiles: [{ name: "Alex", weight: 60 }],
+});
+cardOne._storedProfile = "Inconnu";
+assert.equal(cardOne._activeProfile().name, "Alex");
+assert.equal(cardOne._weight(), 60);
+const est60 = cardOne._estimatedCalories();
+assert.ok(est60 > 41 && est60 < 42, `estimation à 60 kg : ${est60}`);
+
+// Noms en double / poids invalides écartés.
+const cardBad = new WalkingPadCard();
+cardBad.setConfig({
+  entity: "sensor.c2_etat",
+  profiles: [
+    { name: "A", weight: 70 },
+    { name: "a", weight: 80 },
+    { name: "", weight: 60 },
+    { name: "B", weight: 10 },
+  ],
+});
+assert.deepEqual(
+  cardBad._profiles().map((p) => [p.name, p.weight]),
+  [
+    ["A", 70],
+    ["B", null],
+  ]
+);
+
+/* 3e. Paliers personnalisés (unités d'affichage) -------------------- */
+const cardPreset = new WalkingPadCard();
+cardPreset.hass = hass;
+cardPreset.setConfig({ entity: "sensor.c2_etat", presets: [2, 3.5, 4.5, 6] });
+assert.deepEqual(cardPreset._presets(), [2, 3.5, 4.5, 6]);
+
+// Hors bornes → ramenés dans la plage du modèle (0,5–6 km/h).
+cardPreset.setConfig({ entity: "sensor.c2_etat", presets: [0.2, 5, 9] });
+assert.deepEqual(cardPreset._presets(), [0.5, 5, 6]);
+
+// Valeurs invalides ignorées.
+cardPreset.setConfig({ entity: "sensor.c2_etat", presets: ["x", -2, 4] });
+assert.deepEqual(cardPreset._presets(), [4]);
+
+// Paliers en mph convertis vers le natif (km/h) puis alignés sur le pas.
+const hassPresetMi = { ...hass, config: { unit_system: { length: "mi" } } };
+cardPreset.hass = hassPresetMi;
+cardPreset.setConfig({ entity: "sensor.c2_etat", presets: [3, 5] });
+assert.deepEqual(cardPreset._presets(), [5, 6]);
+cardPreset.hass = hass;
+
+/* 3f. Lissage : extrapolation entre deux poussées ------------------- */
+const t0 = Date.now() - 20000;
+const mkSample = (base, state, ts, attributes) => ({
+  ...base,
+  state: String(state),
+  attributes: attributes ?? base.attributes,
+  last_updated: new Date(ts).toISOString(),
+});
+const smoothStates = {
+  ...states,
+  "sensor.c2_duree": mkSample(states["sensor.c2_duree"], 700, t0),
+  "sensor.c2_distance": mkSample(states["sensor.c2_distance"], 0.5, t0, {
+    unit_of_measurement: "km",
+  }),
+  "sensor.c2_pas": mkSample(states["sensor.c2_pas"], 900, t0),
+};
+const hassSmooth = { ...hass, states: smoothStates };
+const cardSmooth = new WalkingPadCard();
+cardSmooth.hass = hassSmooth;
+cardSmooth.setConfig({ entity: "sensor.c2_etat" });
+cardSmooth._refreshTrends();
+
+// Premier échantillon : aucun taux, valeur brute.
+assert.equal(cardSmooth._smoothTotal("sensor.c2_duree", true, t0 + 3000), 700);
+
+// Échantillon suivant 5 s plus tard : +5 s de durée → 1 s/s.
+smoothStates["sensor.c2_duree"] = mkSample(smoothStates["sensor.c2_duree"], 705, t0 + 5000);
+smoothStates["sensor.c2_distance"] = mkSample(
+  smoothStates["sensor.c2_distance"],
+  0.51,
+  t0 + 5000
+);
+cardSmooth._refreshTrends();
+
+// 2 s après l'échantillon : durée 707, distance 0,514 km (0,002 km/s).
+assert.equal(cardSmooth._smoothTotal("sensor.c2_duree", true, t0 + 7000), 707);
+assert.ok(
+  Math.abs(cardSmooth._smoothTotal("sensor.c2_distance", true, t0 + 7000) - 0.514) < 1e-9
+);
+// À l'arrêt ou en pause : aucune extrapolation.
+assert.equal(cardSmooth._smoothTotal("sensor.c2_duree", false, t0 + 7000), 705);
+// Plafond de 6 s tant que l'échantillon reste récent (5 s + 6 s max).
+assert.equal(cardSmooth._smoothTotal("sensor.c2_duree", true, t0 + 15000), 711);
+// Échantillon trop vieux (pause, lien coupé) : on revient à la valeur réelle.
+assert.equal(cardSmooth._smoothTotal("sensor.c2_duree", true, t0 + 60000), 705);
+// Compteur remis à zéro (nouvelle séance) : le taux retombe à zéro.
+smoothStates["sensor.c2_duree"] = mkSample(smoothStates["sensor.c2_duree"], 3, t0 + 9000);
+cardSmooth._refreshTrends();
+assert.equal(cardSmooth._smoothTotal("sensor.c2_duree", true, t0 + 20000), 3);
+
 /* 4. Mode auto : pas de number de vitesse --------------------------- */
 const autoStates = { ...states };
 delete autoStates["number.c2_vitesse"];

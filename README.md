@@ -68,7 +68,9 @@ entity: sensor.c2_walkingpad_state   # n'importe quelle entité du tapis
 |---|---|---|
 | `entity` | *requis* | N'importe quelle entité de l'appareil (capteur, switch, number, bouton…) |
 | `show_stats` | `true` | Bloc durée / distance / pas / calories |
-| `weight` | *vide* | Poids en kg : sert à **estimer** les calories quand le tapis ne les remonte pas (voir plus bas) |
+| `weight` | *vide* | Poids en kg : sert à **estimer** les calories quand le tapis ne les remonte pas |
+| `presets` | *calculés* | Paliers de vitesse, dans l'unité affichée (km/h ou mph) |
+| `profiles` | `[]` | Profils `{ name, weight, presets }` ; sélecteur affiché dès 2 profils |
 | `show_connection` | `true` | Badge « Connecté / Déconnecté » |
 | `show_stay_connected` | `true` | Bouton « Libérer le tapis » / « Reprendre le lien » |
 | `show_protocol` | `true` | Protocole détecté (FTMS, WiLink, Sperax) |
@@ -83,6 +85,46 @@ accent: "#38bdf8"
 show_stats: true
 show_sound: false
 ```
+
+### Paliers de vitesse personnalisés
+
+Par défaut, la carte déduit 4 paliers des bornes du modèle. On peut fixer les siens :
+
+```yaml
+type: custom:walkingpad-card
+entity: sensor.c2_walkingpad_state
+presets: [2, 3.5, 4.5, 6]   # unité affichée : km/h, ou mph en impérial
+```
+
+Les valeurs sont alignées sur le pas du `number` et ramenées dans les bornes du
+modèle (0,5–6 km/h sur un C2, jusqu'à 12 sur un P3 Max). Les paliers se règlent
+aussi dans l'éditeur graphique, champ « Paliers de vitesse ».
+
+### Profils (poids et paliers par personne)
+
+```yaml
+type: custom:walkingpad-card
+entity: sensor.c2_walkingpad_state
+weight: 70                    # poids par défaut (sans profil)
+presets: [2, 3.5, 4.5, 6]     # paliers par défaut
+profiles:
+  - name: Marco
+    weight: 74
+    presets: [2, 3.5, 4.5, 6]
+  - name: Polo
+    weight: 61
+    presets: [1.5, 2.5, 3.5, 4.5]
+```
+
+- Dès **2 profils**, un sélecteur apparaît (chips prénom) au-dessus des boutons :
+  le profil actif fournit le poids (estimation des calories) et les paliers.
+- Un seul profil s'applique automatiquement, sans sélecteur.
+- La sélection est mémorisée **dans le navigateur** (`localStorage`, clé
+  `walkingpad-card:profile:<appareil>`) : chaque téléphone ou navigateur peut
+  avoir la sienne.
+- Les profils vivent dans la carte, pas dans l'intégration : ils ne changent que
+  l'affichage (poids → calories estimées) et les raccourcis de vitesse, jamais le
+  comportement du tapis.
 
 ### Éditeur graphique
 
@@ -116,6 +158,10 @@ domaine `king_smith`.
   (le tapis continue, seuls les capteurs cessent d'être en direct). Le bouton
   devient ensuite **« Reprendre le lien »** (`switch.turn_on`) pour récupérer la
   connexion.
+- **Statistiques lissées** : l'intégration ne pousse les compteurs que toutes
+  les ~5 s. La carte garde le dernier échantillon et extrapole durée, distance,
+  pas et calories entre deux poussées (plafond de 6 s, coupé à l'arrêt), avec un
+  rafraîchissement chaque seconde.
 - **Optimisme** : après un appui, la consigne est affichée immédiatement puis
   remplacée par la valeur réelle (délai de 6 à 10 s).
 - **Animations** désactivées si `prefers-reduced-motion`.
