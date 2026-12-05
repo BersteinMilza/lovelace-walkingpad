@@ -33,6 +33,16 @@ Clés utilisées (`const K`) : `walkingpad_current_speed`, `_distance`, `_durati
 `_belt`), `_speed` (number), `_stop_session`, `_reconnect`, `_stay_connected`,
 `_sound`, `_current_incline`, `_incline`, `_current_vibration`, `_vibration`.
 
+Unités et données :
+
+- `sensor.walkingpad_distance` est en **km** (`native_unit_of_measurement = km`,
+  l'intégration divise déjà par 1000) et HA le convertit en mi : toujours lire
+  `unit_of_measurement`, jamais supposer des mètres.
+- Les calories n'existent **que pour FTMS** (WiLink renvoie 0). La carte estime
+  avec `weight` (option) via l'équation ACSM, marqué `≈`.
+- « Libérer le tapis » = `switch.turn_off` sur `walkingpad_stay_connected`
+  (déconnexion BLE immédiate) ; « Reprendre le lien » = `turn_on`.
+
 Cas à ne pas casser :
 
 - **mode manuel** : `number.walkingpad_speed` existe → play/pause + vitesse ;

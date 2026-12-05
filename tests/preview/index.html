@@ -122,7 +122,6 @@
         reg("sensor.c2_walkingpad_duration", "walkingpad_duration"),
         reg("sensor.c2_walkingpad_distance", "walkingpad_distance"),
         reg("sensor.c2_walkingpad_steps", "walkingpad_steps"),
-        reg("sensor.c2_walkingpad_calories", "walkingpad_calories"),
         reg("sensor.c2_walkingpad_protocol", "walkingpad_protocol"),
         reg("binary_sensor.c2_walkingpad_connected", "walkingpad_connected"),
         reg("switch.c2_walkingpad_belt_switch", "walkingpad_belt_switch", "walkingpad_belt"),
@@ -130,6 +129,7 @@
         reg("switch.c2_walkingpad_sound", "walkingpad_sound"),
         reg("number.c2_walkingpad_speed", "walkingpad_speed"),
         reg("button.c2_walkingpad_stop_session", "walkingpad_stop_session"),
+        reg("button.c2_walkingpad_reconnect", "walkingpad_reconnect"),
       ];
       const mk = (id, state, attributes = {}) => ({
         entity_id: id,
@@ -140,11 +140,11 @@
       const states = {
         "sensor.c2_walkingpad_state": mk("state", running ? "active" : "stopped"),
         "sensor.c2_walkingpad_current_speed": mk("speed", running ? 4.5 : 0),
-        "sensor.c2_walkingpad_duration": mk("duration", 754),
-        "sensor.c2_walkingpad_distance": mk("distance", 1234),
-        "sensor.c2_walkingpad_steps": mk("steps", 1832),
-        "sensor.c2_walkingpad_calories": mk("calories", 78),
-        "sensor.c2_walkingpad_protocol": mk("protocol", "ftms"),
+        "sensor.c2_walkingpad_duration": mk("duration", 1850),
+        // L'intégration publie des km (et rien pour les calories en WiLink).
+        "sensor.c2_walkingpad_distance": mk("distance", 2.31, { unit_of_measurement: "km" }),
+        "sensor.c2_walkingpad_steps": mk("steps", 2862),
+        "sensor.c2_walkingpad_protocol": mk("protocol", "wilink"),
         "binary_sensor.c2_walkingpad_connected": mk("connected", "on"),
         "switch.c2_walkingpad_belt_switch": mk("belt", running ? "on" : "off"),
         "switch.c2_walkingpad_stay_connected": mk("stay", "on"),
@@ -156,6 +156,7 @@
           unit_of_measurement: "km/h",
         }),
         "button.c2_walkingpad_stop_session": mk("stop", "unknown"),
+        "button.c2_walkingpad_reconnect": mk("reconnect", "unknown"),
       };
 
       const hass = {
@@ -173,7 +174,8 @@
 
       await import("../../dist/walkingpad-card.js");
       const card = document.getElementById("card");
-      card.setConfig({ entity: "sensor.c2_walkingpad_state" });
+      // Poids : sert à estimer les calories absentes en WiLink.
+      card.setConfig({ entity: "sensor.c2_walkingpad_state", weight: 70 });
       card.hass = hass;
     </script>
   </body>

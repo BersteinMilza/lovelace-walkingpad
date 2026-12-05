@@ -68,8 +68,9 @@ entity: sensor.c2_walkingpad_state   # n'importe quelle entité du tapis
 |---|---|---|
 | `entity` | *requis* | N'importe quelle entité de l'appareil (capteur, switch, number, bouton…) |
 | `show_stats` | `true` | Bloc durée / distance / pas / calories |
+| `weight` | *vide* | Poids en kg : sert à **estimer** les calories quand le tapis ne les remonte pas (voir plus bas) |
 | `show_connection` | `true` | Badge « Connecté / Déconnecté » |
-| `show_stay_connected` | `true` | Bouton « Rester connecté » |
+| `show_stay_connected` | `true` | Bouton « Libérer le tapis » / « Reprendre le lien » |
 | `show_protocol` | `true` | Protocole détecté (FTMS, WiLink, Sperax) |
 | `show_sound` | `true` | Bouton bip (modèles qui l'exposent) |
 | `show_incline` | `true` | Inclinaison / vibration (Sperax) |
@@ -97,9 +98,24 @@ domaine `king_smith`.
   bande. En mode manuel, off = **pause** (les compteurs sont conservés).
 - **Stop** : `button.press` sur le bouton d'arrêt de session — remet les compteurs
   à zéro. Désactivé quand le tapis est déjà à l'arrêt.
+- **Distance** : l'entité de l'intégration est déjà en km (`unit_of_measurement`
+  = km, ou mi si Home Assistant est configuré en impérial) ; la carte lit cette
+  unité au lieu de supposer des mètres.
+- **Calories** : sur les tapis **WiLink** (legacy, ex. C2 / A1), le protocole ne
+  transporte pas les calories et l'intégration ne crée pas de capteur. La carte
+  affiche alors une **estimation** (`≈`) calculée depuis le poids (`weight`),
+  la vitesse et la durée. Laisser `weight` vide pour afficher « — ». Les tapis
+  FTMS/Sperax gardent la valeur réelle du tapis.
 - **Vitesse** : `number.set_value`, bornes et pas lus sur l'entité `number`
   (donc dépendants du modèle : 0,5–6 km/h sur un C2/Z1D, jusqu'à 12 sur un P3 Max).
   Conversion automatique km/h ↔ mph selon l'unité de Home Assistant.
+- **Libérer le tapis** : bouton du pied de carte → `switch.turn_off` sur
+  « Rester connecté ». Home Assistant relâche immédiatement le Bluetooth, ce qui
+  permet à l'appli KS Fit (ou au téléphone de quelqu'un d'autre) de s'y
+  connecter. Si la bande tourne encore, un premier appui demande confirmation
+  (le tapis continue, seuls les capteurs cessent d'être en direct). Le bouton
+  devient ensuite **« Reprendre le lien »** (`switch.turn_on`) pour récupérer la
+  connexion.
 - **Optimisme** : après un appui, la consigne est affichée immédiatement puis
   remplacée par la valeur réelle (délai de 6 à 10 s).
 - **Animations** désactivées si `prefers-reduced-motion`.
@@ -112,7 +128,9 @@ domaine `king_smith`.
 |---|---|
 | « Entité introuvable » | `entity` vide ou supprimée |
 | Boutons absents / message lecture seule | Télécommande désactivée dans l'intégration |
-| Valeurs figées | « Rester connecté » sur OFF (le tapis est déconnecté) |
+| Valeurs figées | « Rester connecté » sur OFF (le tapis est déconnecté) : appuyer sur « Reprendre le lien » |
+| Calories « — » | Protocole WiLink (pas de calories dans le protocole) : renseigner `weight` pour l'estimation |
+| Distance à 0.00 | Corrigé en 0.2.0 (la carte divisait des km par 1000) |
 | Bouton stop grisé | Le tapis est à l'arrêt et aucune séance n'est en cours |
 
 Console du navigateur : la carte journalise `WALKINGPAD-CARD <version>` au montage.

@@ -10,7 +10,7 @@
 
 import { LitElement, html, css, nothing } from "./vendor/lit.js";
 
-const CARD_VERSION = "0.1.0";
+const CARD_VERSION = "0.2.0";
 const PLATFORM = "king_smith";
 
 /* ------------------------------------------------------------------ *
@@ -88,11 +88,23 @@ const I18N = {
     target: "consigne",
     enableRemote: "Activez la télécommande dans l'intégration pour piloter le tapis.",
     reconnect: "Reconnecter",
+    release: "Libérer le tapis",
+    releaseConfirm: "Confirmer la coupure",
+    releaseHint:
+      "Coupe le Bluetooth : l'appli KS Fit (ou un autre téléphone) pourra s'y connecter.",
+    resumeLink: "Reprendre le lien",
+    resumeHint: "Reprend le Bluetooth pour retrouver les données en direct.",
+    caloriesEst: "Estimation d'après votre poids ({w} kg) : ce tapis ne remonte pas les calories.",
+    noWeight:
+      "Ce tapis ne remonte pas les calories. Renseignez votre poids dans les options de la carte pour les estimer.",
     ed_hint:
       "Choisissez n'importe quelle entité du tapis : les autres sont retrouvées automatiquement (même appareil, plateforme king_smith).",
     ed_stats: "Statistiques (durée, distance, pas, calories)",
     ed_connection: "Badge de connexion",
-    ed_stay: "Bouton « rester connecté »",
+    ed_stay: "Bouton « libérer / reprendre le lien »",
+    ed_weight: "Poids (kg)",
+    ed_weight_hint:
+      "Sert à estimer les calories quand le tapis ne les remonte pas (WiLink). Laisser vide pour masquer l'estimation.",
     ed_protocol: "Protocole et état",
     ed_sound: "Bouton bip",
     ed_incline: "Inclinaison / vibration (Sperax)",
@@ -139,11 +151,23 @@ const I18N = {
     target: "target",
     enableRemote: "Enable remote control in the integration to drive the belt.",
     reconnect: "Reconnect",
+    release: "Release treadmill",
+    releaseConfirm: "Confirm release",
+    releaseHint:
+      "Releases Bluetooth so the KS Fit app (or another phone) can connect.",
+    resumeLink: "Take the link back",
+    resumeHint: "Takes the Bluetooth link back for live data.",
+    caloriesEst: "Estimate from your weight ({w} kg): this treadmill doesn't report calories.",
+    noWeight:
+      "This treadmill doesn't report calories. Set your weight in the card options to estimate them.",
     ed_hint:
       "Pick any entity of the treadmill: the others are discovered automatically (same device, king_smith platform).",
     ed_stats: "Statistics (duration, distance, steps, calories)",
     ed_connection: "Connection badge",
-    ed_stay: "Stay connected button",
+    ed_stay: "Release / take-back link button",
+    ed_weight: "Weight (kg)",
+    ed_weight_hint:
+      "Used to estimate calories when the treadmill doesn't report them (WiLink). Leave empty to hide the estimate.",
     ed_protocol: "Protocol and state",
     ed_sound: "Beep button",
     ed_incline: "Incline / vibration (Sperax)",
@@ -263,6 +287,10 @@ class WalkingPadCard extends LitElement {
     this._pendingBelt = null;
     this._pendingBeltUntil = 0;
     this._stopping = false;
+    this._pendingStay = null;
+    this._pendingStayUntil = 0;
+    this._confirmRelease = false;
+    this._confirmTimer = null;
     this._now = Date.now();
   }
 
@@ -277,6 +305,8 @@ class WalkingPadCard extends LitElement {
     super.disconnectedCallback();
     if (this._tick) clearInterval(this._tick);
     this._tick = null;
+    if (this._confirmTimer) clearTimeout(this._confirmTimer);
+    this._confirmTimer = null;
   }
 
   setConfig(config) {
@@ -291,8 +321,12 @@ class WalkingPadCard extends LitElement {
       show_sound: true,
       show_incline: true,
       accent: "",
+      weight: null,
       ...config,
     };
+    // Poids en kg, borné : sert uniquement à estimer les calories.
+    const weight = Number(this.config.weight);
+    this.config.weight = Number.isFinite(weight) && weight >= 20 && weight <= 300 ? weight : null;
     this._memo = null;
   }
 
@@ -470,6 +504,51 @@ class WalkingPadCard extends LitElement {
     if (id) this._call("button", "press", { entity_id: id });
   }
 
+  /** Switch « rester connecté » avec optimisme local (le BLE met ~1 s). */
+  _stayOn() {
+    if (this._pendingStay !== null && Date.now() < this._pendingStayUntil) {
+      return this._pendingStay;
+    }
+    return this._st(this._r.stayConnected)?.state === "on";
+  }
+
+  _releaseLink() {
+    const r = this._r;
+    if (!r.stayConnected) return;
+    this._pendingStay = false;
+    this._pendingStayUntil = Date.now() + 8000;
+    this._confirmRelease = false;
+    if (this._confirmTimer) clearTimeout(this._confirmTimer);
+    this._confirmTimer = null;
+    this._call("switch", "turn_off", { entity_id: r.stayConnected });
+    this.requestUpdate();
+  }
+
+  /** Coupe le lien ; demande confirmation si la bande tourne encore. */
+  _requestRelease(running) {
+    if (running && !this._confirmRelease) {
+      this._confirmRelease = true;
+      if (this._confirmTimer) clearTimeout(this._confirmTimer);
+      this._confirmTimer = setTimeout(() => {
+        this._confirmRelease = false;
+        this._confirmTimer = null;
+        this.requestUpdate();
+      }, 6000);
+      this.requestUpdate();
+      return;
+    }
+    this._releaseLink();
+  }
+
+  _takeLink() {
+    const r = this._r;
+    if (!r.stayConnected) return;
+    this._pendingStay = true;
+    this._pendingStayUntil = Date.now() + 8000;
+    this._call("switch", "turn_on", { entity_id: r.stayConnected });
+    this.requestUpdate();
+  }
+
   /* -------------------------- format -------------------------- */
 
   _fmtDuration(seconds) {
@@ -482,13 +561,56 @@ class WalkingPadCard extends LitElement {
     return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
   }
 
-  _fmtDistance(meters) {
-    if (meters === null) return "—";
+  /**
+   * Distance de l'entité convertie en kilomètres.
+   *
+   * L'intégration publie la distance en km (`native_unit_of_measurement =
+   * km`, elle divise déjà les mètres du protocole par 1000) et Home Assistant
+   * la convertit en miles si le système d'unités est impérial : on lit donc
+   * `unit_of_measurement` au lieu de supposer des mètres.
+   */
+  _distanceKm(id) {
+    const value = this._num(id);
+    if (value === null) return null;
+    const unit = String(this._st(id)?.attributes?.unit_of_measurement || "km").toLowerCase();
+    if (unit === "m") return value / 1000;
+    if (unit === "mi") return value * 1.609344;
+    if (unit === "ft") return value * 0.0003048;
+    if (unit === "yd") return value * 0.0009144;
+    // km, ou unité inconnue : l'intégration parle en km.
+    return value;
+  }
+
+  _fmtDistance(id) {
+    const km = this._distanceKm(id);
+    if (km === null) return "—";
     const mi = (this.hass?.config?.unit_system?.length || "km") === "mi";
-    const value = mi ? meters / 1609.344 : meters / 1000;
+    const value = mi ? km / 1.609344 : km;
     const unit = mi ? "mi" : "km";
     if (value < 10) return `${value.toFixed(2)}\u2009${unit}`;
     return `${value.toFixed(1)}\u2009${unit}`;
+  }
+
+  /**
+   * Calories estimées quand le tapis ne les remonte pas (protocole WiLink).
+   *
+   * Marche à plat, équation ACSM : VO2 = 0,1 × vitesse(m/min) + 3,5 ml/kg/min,
+   * puis kcal/min = VO2 × poids(kg) / 200. Repli sur la distance (≈ 0,7 kcal
+   * par kg et par km) quand la vitesse instantanée est nulle (pause).
+   */
+  _estimatedCalories() {
+    const weight = this.config?.weight;
+    if (!weight) return null;
+    const r = this._r;
+    const duration = this._num(r.duration); // secondes
+    const speed = this._num(r.speed) ?? this._targetSpeed(); // km/h natifs
+    if (duration && duration > 0 && speed && speed > 0.3) {
+      const vo2 = 0.1 * ((speed * 1000) / 60) + 3.5;
+      return ((vo2 * weight) / 200) * (duration / 60);
+    }
+    const km = this._distanceKm(r.distance);
+    if (km && km > 0) return 0.7 * weight * km;
+    return null;
   }
 
   _fmtSpeed(nativeValue, digits) {
@@ -791,24 +913,33 @@ class WalkingPadCard extends LitElement {
   _renderStats(ctx) {
     const { t, r } = ctx;
     const duration = this._num(r.duration);
-    const distance = this._num(r.distance);
     const steps = this._num(r.steps);
+    // Protocole WiLink : aucune entité calories → estimation locale.
     const calories = this._num(r.calories);
+    const estimated = calories === null ? this._estimatedCalories() : null;
+    const caloriesValue =
+      calories !== null
+        ? `${Math.round(calories)}\u2009kcal`
+        : estimated !== null
+          ? `≈\u2009${Math.round(estimated)}\u2009kcal`
+          : "—";
+    const caloriesTitle =
+      calories !== null
+        ? ""
+        : estimated !== null
+          ? t.caloriesEst.replace("{w}", this.config.weight)
+          : t.noWeight;
     const tiles = [
       { icon: "mdi:timer-outline", label: t.time, value: this._fmtDuration(duration) },
-      { icon: "mdi:map-marker-distance", label: t.distance, value: this._fmtDistance(distance) },
+      { icon: "mdi:map-marker-distance", label: t.distance, value: this._fmtDistance(r.distance) },
       { icon: "mdi:shoe-print", label: t.steps, value: steps === null ? "—" : Math.round(steps).toLocaleString(this.hass?.language || "en") },
-      {
-        icon: "mdi:fire",
-        label: t.calories,
-        value: calories === null ? "—" : `${Math.round(calories)}\u2009kcal`,
-      },
+      { icon: "mdi:fire", label: t.calories, value: caloriesValue, title: caloriesTitle },
     ];
     return html`
       <div class="stats">
         ${tiles.map(
           (tile) => html`
-            <div class="stat">
+            <div class="stat" title=${tile.title || ""}>
               <ha-icon icon=${tile.icon}></ha-icon>
               <div class="stat-text">
                 <div class="stat-value">${tile.value}</div>
@@ -822,17 +953,18 @@ class WalkingPadCard extends LitElement {
   }
 
   _renderFooter(ctx) {
-    const { t, r, connected, protocol } = ctx;
+    const { t, r, connected, protocol, running } = ctx;
     const disconnected = connected === false;
     const incline = this._num(r.incline);
     const vibration = this._num(r.vibration);
     const showIncline = this.config.show_incline && incline !== null && r.inclineNumber;
     const showVibration = this.config.show_incline && vibration !== null && r.vibrationNumber;
-    const stay = this._st(r.stayConnected);
     const sound = this._st(r.sound);
+    const showLink = this.config.show_stay_connected && !!r.stayConnected;
+    const stayOn = showLink ? this._stayOn() : null;
 
     if (
-      !this.config.show_stay_connected &&
+      !showLink &&
       !this.config.show_sound &&
       !showIncline &&
       !showVibration &&
@@ -856,16 +988,6 @@ class WalkingPadCard extends LitElement {
                 <span>${t.vibration} ${Math.round(vibration)}/4</span>
               </div>`
             : ""}
-          ${this.config.show_stay_connected && stay
-            ? html`<button
-                class="mini toggle ${stay.state === "on" ? "on" : ""}"
-                title=${t.stayConnected}
-                @click=${() => this._toggleSwitch(r.stayConnected)}
-              >
-                <ha-icon icon=${stay.state === "on" ? "mdi:bluetooth-connect" : "mdi:bluetooth-off"}></ha-icon>
-                <span>${t.stayConnected}</span>
-              </button>`
-            : ""}
           ${this.config.show_sound && sound
             ? html`<button
                 class="mini toggle ${sound.state === "on" ? "on" : ""}"
@@ -877,7 +999,23 @@ class WalkingPadCard extends LitElement {
             : ""}
         </div>
         <div class="footer-right">
-          ${disconnected && r.reconnect
+          ${showLink && stayOn
+            ? html`<button
+                class="mini action release ${this._confirmRelease ? "confirm" : ""}"
+                title=${t.releaseHint}
+                @click=${() => this._requestRelease(running)}
+              >
+                <ha-icon icon=${this._confirmRelease ? "mdi:link-off" : "mdi:bluetooth-off"}></ha-icon>
+                <span>${this._confirmRelease ? t.releaseConfirm : t.release}</span>
+              </button>`
+            : ""}
+          ${showLink && !stayOn
+            ? html`<button class="mini action" title=${t.resumeHint} @click=${this._takeLink}>
+                <ha-icon icon="mdi:bluetooth-connect"></ha-icon>
+                <span>${t.resumeLink}</span>
+              </button>`
+            : ""}
+          ${disconnected && r.reconnect && !(showLink && !stayOn)
             ? html`<button class="mini action" @click=${() => this._press(r.reconnect)}>
                 <ha-icon icon="mdi:bluetooth-connect"></ha-icon>
                 <span>${t.reconnect}</span>
@@ -1481,6 +1619,16 @@ WalkingPadCard.styles = css`
     background: rgba(255, 255, 255, 0.1);
     color: #e2e8f0;
   }
+  .mini.action.release:hover {
+    color: #fecaca;
+    background: rgba(239, 68, 68, 0.14);
+  }
+  .mini.action.confirm {
+    color: #fecaca;
+    background: rgba(239, 68, 68, 0.22);
+    box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.45);
+    animation: confirm-blink 1.1s ease-in-out infinite;
+  }
   .proto-chip {
     font-size: 10px;
     letter-spacing: 0.8px;
@@ -1538,6 +1686,15 @@ WalkingPadCard.styles = css`
       transform: rotate(360deg);
     }
   }
+  @keyframes confirm-blink {
+    0%,
+    100% {
+      box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.45);
+    }
+    50% {
+      box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.9);
+    }
+  }
 
   /* Carte étroite (colonne mobile ou demi-écran) : on réorganise */
   @container (max-width: 430px) {
@@ -1584,7 +1741,8 @@ WalkingPadCard.styles = css`
     .pulse,
     .belt-strip.running .belt-lines,
     .belt-strip.running .runner,
-    .btn.stop.busy ha-icon {
+    .btn.stop.busy ha-icon,
+    .mini.action.confirm {
       animation: none !important;
     }
     .bar {
@@ -1643,6 +1801,31 @@ class WalkingPadCardEditor extends LitElement {
     `;
   }
 
+  _weightRow(t) {
+    return html`
+      <label class="row">
+        <span>${t.ed_weight}</span>
+        <input
+          class="num"
+          type="number"
+          min="20"
+          max="300"
+          step="0.5"
+          inputmode="decimal"
+          placeholder="70"
+          .value=${this._config.weight ?? ""}
+          @change=${(ev) => {
+            const value = parseFloat(ev.target.value);
+            this._changed((c) => {
+              c.weight = Number.isFinite(value) && value > 0 ? value : null;
+            });
+          }}
+        />
+      </label>
+      <p class="hint">${t.ed_weight_hint}</p>
+    `;
+  }
+
   render() {
     if (!this.hass) return html``;
     const t = I18N[langOf(this.hass)];
@@ -1663,6 +1846,7 @@ class WalkingPadCardEditor extends LitElement {
         ${this._toggleRow(t.ed_protocol, "show_protocol")}
         ${this._toggleRow(t.ed_sound, "show_sound")}
         ${this._toggleRow(t.ed_incline, "show_incline")}
+        ${this._weightRow(t)}
       </div>
     `;
   }
@@ -1718,6 +1902,17 @@ WalkingPadCardEditor.styles = css`
   }
   .row input[type="checkbox"]:checked::after {
     transform: translateX(16px);
+  }
+  .row input.num {
+    width: 84px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 8px;
+    font: inherit;
+    text-align: right;
+    color: var(--primary-text-color);
+    background: var(--card-background-color);
+    box-shadow: inset 0 0 0 1px var(--divider-color, rgba(255, 255, 255, 0.12));
   }
 `;
 

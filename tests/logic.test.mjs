@@ -11,7 +11,7 @@ const SRC = path.resolve(
 let src = fs.readFileSync(SRC, "utf8");
 src = src.replace(
   /import \{[\s\S]*?\} from "(?:https:\/\/unpkg\.com\/[^"]+|\.\/vendor\/lit\.js)";/,
-  "const LitElement = class { static get properties() { return {}; } };\n" +
+  "const LitElement = class {\n  static get properties() { return {}; }\n  requestUpdate() {}\n};\n" +
     "const html = () => '';\nconst css = () => '';"
 );
 assert.ok(!src.includes("unpkg.com") && !src.includes("./vendor/lit.js"), "import Lit non neutralisé");
@@ -84,8 +84,7 @@ states["sensor.c2_duree"].state = "754";
 states["sensor.c2_distance"].state = "1234";
 states["sensor.c2_pas"].state = "1832";
 states["sensor.c2_calories"].state = "78";
-states["sensor.c2_protocole"].state = "ftms";
-states["binary_sensor.c2_connecte"].state = "on";
+states["sensor.c2_protocole"].state = "ftms";states["binary_sensor.c2_connecte"].state = "on";
 states["switch.c2_bande"].state = "on";
 states["switch.c2_rester_connecte"].state = "on";
 states["switch.c2_bip"].state = "off";
@@ -96,6 +95,10 @@ const hass = {
   entities,
   devices: { dev1: { name_by_user: "WalkingPad C2" } },
   states,
+  calls: [],
+};
+hass.callService = function (domain, service, data) {
+  this.calls.push({ domain, service, data });
 };
 
 /* 1. Découverte à partir de n'importe quelle entité ------------------ */
@@ -148,7 +151,30 @@ assert.equal(card._fmtSpeed(4.5), "4.5");
 assert.equal(card._fmtSpeed(null), "—");
 assert.equal(card._fmtDuration(754), "12:34");
 assert.equal(card._fmtDuration(3725), "1:02:05");
-assert.equal(card._fmtDistance(1234), "1.23\u2009km"); // espace fine insécable
+
+// Distance : l'intégration publie des km, pas des mètres.
+states["sensor.c2_distance"].state = "2.31";
+states["sensor.c2_distance"].attributes.unit_of_measurement = "km";
+assert.equal(card._fmtDistance("sensor.c2_distance"), "2.31\u2009km");
+assert.equal(card._distanceKm("sensor.c2_distance"), 2.31);
+
+// L'ancienne hypothèse « mètres » reste gérée.
+states["sensor.c2_distance"].state = "2310";
+states["sensor.c2_distance"].attributes.unit_of_measurement = "m";
+assert.equal(card._fmtDistance("sensor.c2_distance"), "2.31\u2009km");
+
+// Capteur déjà converti en miles par Home Assistant (système impérial).
+const hassMiCard = { ...hass, config: { unit_system: { length: "mi" } } };
+card.hass = hassMiCard;
+states["sensor.c2_distance"].state = "1.44";
+states["sensor.c2_distance"].attributes.unit_of_measurement = "mi";
+assert.equal(card._fmtDistance("sensor.c2_distance"), "1.44\u2009mi");
+
+// km natifs affichés en miles.
+states["sensor.c2_distance"].state = "2.31";
+states["sensor.c2_distance"].attributes.unit_of_measurement = "km";
+assert.equal(card._fmtDistance("sensor.c2_distance"), "1.44\u2009mi");
+card.hass = hass;
 assert.equal(card._stateLabel("active"), "En marche");
 assert.equal(card._stateLabel("paused"), "En pause");
 assert.equal(card._beltOn(), true);
@@ -163,7 +189,58 @@ const hassMi = {
 card.hass = hassMi;
 assert.equal(card._unit().label, "mph");
 assert.equal(card._fmtSpeed(4.5), "2.8"); // 4.5 km/h ≈ 2.8 mph
-assert.equal(card._fmtDistance(1609.344), "1.00\u2009mi");
+assert.equal(card._fmtDistance("sensor.c2_distance"), "1.44\u2009mi");
+
+/* 3b. Calories : estimation quand le capteur manque (WiLink) -------- */
+const noCalStates = { ...states };
+const noCalEntities = { ...entities };
+delete noCalStates["sensor.c2_calories"];
+delete noCalEntities["sensor.c2_calories"];
+const hassNoCal = { ...hass, states: noCalStates, entities: noCalEntities };
+const cardNoCal = new WalkingPadCard();
+cardNoCal.hass = hassNoCal;
+cardNoCal.config = { entity: "sensor.c2_etat" };
+assert.equal(cardNoCal._estimatedCalories(), null, "sans poids: pas d'estimation");
+cardNoCal.setConfig({ entity: "sensor.c2_etat", weight: 70 });
+const est = cardNoCal._estimatedCalories();
+// 4,5 km/h pendant 754 s à 70 kg → VO2 11 ml/kg/min → ≈ 48 kcal
+assert.ok(est > 47 && est < 49, `estimation calories: ${est}`);
+
+// Poids hors bornes → ignoré (pas d'estimation fantaisiste).
+const cardWeight = new WalkingPadCard();
+cardWeight.setConfig({ entity: "sensor.c2_etat", weight: "5" });
+assert.equal(cardWeight.config.weight, null);
+cardWeight.setConfig({ entity: "sensor.c2_etat", weight: "72.5" });
+assert.equal(cardWeight.config.weight, 72.5);
+
+/* 3c. Libérer / reprendre le lien Bluetooth ------------------------- */
+const cardLink = new WalkingPadCard();
+cardLink.hass = { ...hass, calls: [] };
+cardLink.setConfig({ entity: "sensor.c2_etat" });
+assert.equal(cardLink._stayOn(), true);
+
+// Bande à l'arrêt : coupure immédiate, sans confirmation.
+cardLink._requestRelease(false);
+assert.equal(cardLink._confirmRelease, false);
+assert.equal(cardLink.hass.calls.pop()?.domain, "switch");
+assert.equal(cardLink._pendingStay, false);
+
+// Bande en marche : premier appui = demande de confirmation.
+cardLink._pendingStay = null;
+cardLink._requestRelease(true);
+assert.equal(cardLink._confirmRelease, true);
+assert.equal(cardLink.hass.calls.length, 0);
+
+// Second appui = coupure.
+cardLink._requestRelease(true);
+assert.equal(cardLink._confirmRelease, false);
+assert.equal(cardLink.hass.calls.pop()?.service, "turn_off");
+
+// Reprise du lien : rallume « rester connecté ».
+cardLink._takeLink();
+assert.equal(cardLink.hass.calls.pop()?.service, "turn_on");
+assert.equal(cardLink._pendingStay, true);
+clearTimeout(cardLink._confirmTimer);
 
 /* 4. Mode auto : pas de number de vitesse --------------------------- */
 const autoStates = { ...states };
@@ -192,6 +269,5 @@ assert.equal(rRo.belt, null);
 assert.equal(rRo.speedNumber, null);
 assert.equal(rRo.stop, null);
 assert.equal(rRo.speed, "sensor.c2_vitesse_actuelle", "lecture seule: capteurs ok");
-
 console.log("✓ tous les tests passent");
 fs.rmSync(tmpDir, { recursive: true, force: true });
