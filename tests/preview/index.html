@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WalkingPad Card — aperçu hors Home Assistant</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/@mdi/font@7.4.47/css/materialdesignicons.min.css"
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+        --card-background-color: #1c1c1e;
+        --primary-text-color: #e1e1e1;
+        --ha-card-border-radius: 16px;
+      }
+      body {
+        margin: 0;
+        padding: 18px;
+        background: #111214;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        display: flex;
+        justify-content: center;
+      }
+      #root {
+        width: var(--w, 460px);
+      }
+      ha-card {
+        display: block;
+        border-radius: var(--ha-card-border-radius);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+        background: var(--card-background-color);
+        color: var(--primary-text-color);
+      }
+      /* Stub de ha-icon : rend une vraie icône MDI dans un shadow root,
+         comme le fait le composant de Home Assistant. */
+      ha-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 1em;
+        height: 1em;
+        line-height: 1;
+        font-size: var(--mdc-icon-size, 24px);
+      }
+      #err {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        margin: 0;
+        padding: 8px 12px;
+        color: #fca5a5;
+        background: #450a0a;
+        font: 12px/1.4 ui-monospace, monospace;
+        white-space: pre-wrap;
+        z-index: 10;
+      }
+      #err:empty {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <pre id="err"></pre>
+    <div id="root">
+      <walkingpad-card id="card"></walkingpad-card>
+    </div>
+
+    <script type="module">
+      // ---------------------------------------------------------------
+      // Aperçu de la carte sans Home Assistant.
+      //   ?state=run|idle   tapis en marche / à l'arrêt
+      //   ?w=520            largeur de la carte en px
+      // ---------------------------------------------------------------
+      const params = new URLSearchParams(location.search);
+      const err = document.getElementById("err");
+      const log = (message) => (err.textContent += message + "\n");
+      window.addEventListener("unhandledrejection", (e) => log("REJ " + (e.reason?.stack || e.reason)));
+      window.addEventListener("error", (e) => log("ERR " + e.message));
+
+      const width = params.get("w");
+      if (width) document.getElementById("root").style.setProperty("--w", width + "px");
+      const running = params.get("state") !== "idle";
+
+      class HaIcon extends HTMLElement {
+        static get observedAttributes() {
+          return ["icon"];
+        }
+        constructor() {
+          super();
+          this.attachShadow({ mode: "open" });
+        }
+        attributeChangedCallback() {
+          this._draw();
+        }
+        connectedCallback() {
+          this._draw();
+        }
+        _draw() {
+          const name = (this.getAttribute("icon") || "").replace(/^mdi:/, "");
+          this.shadowRoot.innerHTML =
+            '<style>@import url("https://unpkg.com/@mdi/font@7.4.47/css/materialdesignicons.min.css");</style>' +
+            (name ? `<i class="mdi mdi-${name}"></i>` : "");
+        }
+      }
+      customElements.define("ha-icon", HaIcon);
+
+      // ---- jeu de données factice, calqué sur l'intégration king_smith ----
+      const MAC = "AA:BB:CC:DD:EE:FF";
+      const reg = (entity_id, key, translation_key = key) => ({
+        entity_id,
+        platform: "king_smith",
+        device_id: "dev1",
+        unique_id: `${MAC}-${key}`,
+        translation_key,
+      });
+      const entries = [
+        reg("sensor.c2_walkingpad_state", "walkingpad_state"),
+        reg("sensor.c2_walkingpad_current_speed", "walkingpad_current_speed"),
+        reg("sensor.c2_walkingpad_duration", "walkingpad_duration"),
+        reg("sensor.c2_walkingpad_distance", "walkingpad_distance"),
+        reg("sensor.c2_walkingpad_steps", "walkingpad_steps"),
+        reg("sensor.c2_walkingpad_calories", "walkingpad_calories"),
+        reg("sensor.c2_walkingpad_protocol", "walkingpad_protocol"),
+        reg("binary_sensor.c2_walkingpad_connected", "walkingpad_connected"),
+        reg("switch.c2_walkingpad_belt_switch", "walkingpad_belt_switch", "walkingpad_belt"),
+        reg("switch.c2_walkingpad_stay_connected", "walkingpad_stay_connected"),
+        reg("switch.c2_walkingpad_sound", "walkingpad_sound"),
+        reg("number.c2_walkingpad_speed", "walkingpad_speed"),
+        reg("button.c2_walkingpad_stop_session", "walkingpad_stop_session"),
+      ];
+      const mk = (id, state, attributes = {}) => ({
+        entity_id: id,
+        state: String(state),
+        attributes,
+        last_updated: new Date(Date.now() - 4000).toISOString(),
+      });
+      const states = {
+        "sensor.c2_walkingpad_state": mk("state", running ? "active" : "stopped"),
+        "sensor.c2_walkingpad_current_speed": mk("speed", running ? 4.5 : 0),
+        "sensor.c2_walkingpad_duration": mk("duration", 754),
+        "sensor.c2_walkingpad_distance": mk("distance", 1234),
+        "sensor.c2_walkingpad_steps": mk("steps", 1832),
+        "sensor.c2_walkingpad_calories": mk("calories", 78),
+        "sensor.c2_walkingpad_protocol": mk("protocol", "ftms"),
+        "binary_sensor.c2_walkingpad_connected": mk("connected", "on"),
+        "switch.c2_walkingpad_belt_switch": mk("belt", running ? "on" : "off"),
+        "switch.c2_walkingpad_stay_connected": mk("stay", "on"),
+        "switch.c2_walkingpad_sound": mk("sound", "off"),
+        "number.c2_walkingpad_speed": mk("number", running ? 4.5 : 0.5, {
+          min: 0.5,
+          max: 6,
+          step: 0.5,
+          unit_of_measurement: "km/h",
+        }),
+        "button.c2_walkingpad_stop_session": mk("stop", "unknown"),
+      };
+
+      const hass = {
+        language: params.get("lang") || "fr",
+        config: { unit_system: { length: params.get("units") === "mi" ? "mi" : "km" } },
+        entities: Object.fromEntries(entries.map((e) => [e.entity_id, e])),
+        devices: { dev1: { name_by_user: "WalkingPad C2" } },
+        states,
+        callService: (domain, service, data) => {
+          log(`service: ${domain}.${service} ${JSON.stringify(data)}`);
+          if (domain === "switch") states[data.entity_id].state = service === "turn_on" ? "on" : "off";
+          if (domain === "number") states[data.entity_id].state = String(data.value);
+        },
+      };
+
+      await import("../../dist/walkingpad-card.js");
+      const card = document.getElementById("card");
+      card.setConfig({ entity: "sensor.c2_walkingpad_state" });
+      card.hass = hass;
+    </script>
+  </body>
+</html>
